@@ -1,1 +1,1 @@
-https://github.com/<ваш-логин>/<репозиторий>
+https://github.com/asukhoy/tests
