@@ -1,0 +1,93 @@
+name: Static analysis
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  static-analysis:
+    name: Static analysis chain + tests
+    runs-on: ubuntu-latest
+    env:
+      REPORT_DIR: reports
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      # Java нужна системным тестам: фикстура поднимает server/HomeTask04Java.jar
+      # (байткод Java 17).
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install project dependencies and analyzers
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+          pip list
+
+      # Каждый шаг ниже падает с кодом возврата анализатора: никаких
+      # "|| true" и continue-on-error. Шаги выполняются строго по порядку,
+      # следующий запускается только после успеха предыдущего.
+      - name: 1. black (formatting)
+        run: bash ci/run_check.sh 1-black black --check --diff .
+
+      - name: 2. flake8 (style, without CCR001)
+        run: bash ci/run_check.sh 2-flake8 flake8 src --extend-ignore=CCR001
+
+      - name: 3. flake8-cognitive-complexity (CCR001, max 7)
+        run: >-
+          bash ci/run_check.sh 3-cognitive-complexity
+          flake8 src --select=CCR001 --max-cognitive-complexity=7
+
+      - name: 4. pyrefly (static typing)
+        run: bash ci/run_check.sh 4-pyrefly pyrefly check
+
+      - name: 5. vulture (dead code in src)
+        run: bash ci/run_check.sh 5-vulture vulture src vulture_whitelist.py
+
+      - name: 6. bandit (security, all levels)
+        run: bash ci/run_check.sh 6-bandit bandit -r src
+
+      - name: 7. pytest (unit + system tests)
+        run: bash ci/run_check.sh 7-pytest python -m pytest -v
+
+      - name: 8. vulture on tests (additional)
+        run: >-
+          bash ci/run_check.sh 8-vulture-tests
+          vulture src tests vulture_whitelist.py vulture_whitelist_tests.py
+
+      - name: 9. bandit on tests (additional)
+        run: bash ci/run_check.sh 9-bandit-tests bandit -r tests -c bandit_tests.yaml
+
+      # Отчёт собирается и публикуется и при падении проверки (if: always()),
+      # чтобы был виден вывод упавшего анализатора. На итоговый статус job
+      # это не влияет: упавший шаг выше уже сделал запуск красным.
+      - name: Build markdown report
+        if: always()
+        run: |
+          mkdir -p "$REPORT_DIR"
+          python ci/build_report.py "$REPORT_DIR" > "$REPORT_DIR/static-analysis-report.md"
+          cat "$REPORT_DIR/static-analysis-report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-analysis-report
+          path: ${{ env.REPORT_DIR }}/
+          if-no-files-found: error

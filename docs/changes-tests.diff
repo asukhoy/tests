@@ -1,0 +1,553 @@
+diff --git a/x/tests/ru/hse/client/TestServerClientSystem.py b/b/tests/ru/hse/client/TestServerClientSystem.py
+index 39bcfe2..53ee0d5 100644
+--- a/x/tests/ru/hse/client/TestServerClientSystem.py
++++ b/b/tests/ru/hse/client/TestServerClientSystem.py
+@@ -1,10 +1,15 @@
+ import os
+-import time
++import shutil
+ import socket
+-import pytest
+-from subprocess import Popen, PIPE
++
++# subprocess нужен только для запуска тестового Java-сервера.
++import subprocess  # nosec B404
++import time
++import uuid
+ from pathlib import Path
+-from random import randint
++
++import pytest
++import requests
+ 
+ from ru.hse.client.Client import Client
+ 
+@@ -20,6 +25,40 @@ def _wait_port(host: str, port: int, timeout_s: float = 10.0) -> None:
+     raise RuntimeError(f"Server did not start on {host}:{port} within {timeout_s}s")
+ 
+ 
++def _wait_ready(base_url: str, timeout_s: float = 10.0) -> None:
++    """Ждёт, пока сервер начнёт обрабатывать маршруты API.
++
++    Порт открывается раньше, чем регистрируются маршруты, и первый запрос
++    мог получить 404. Поэтому опрашиваем /login, пока ответ не перестанет
++    быть 404.
++    """
++    deadline = time.time() + timeout_s
++    while time.time() < deadline:
++        try:
++            response = requests.post(f"{base_url}/login", json={}, timeout=1)
++            if response.status_code != 404:
++                return
++        except requests.RequestException:
++            pass
++        time.sleep(0.1)
++    raise RuntimeError(f"Server API at {base_url} is not ready within {timeout_s}s")
++
++
++def _unique_login(prefix: str) -> str:
++    # uuid вместо randint(0, 2000): сервер хранит аккаунты между запусками,
++    # и случайное число из маленького диапазона давало коллизии логинов.
++    return f"{prefix}_{uuid.uuid4().hex[:12]}"
++
++
++def _stop_server(process: subprocess.Popen) -> None:
++    """Корректно останавливает сервер командой stop, иначе завершает процесс."""
++    try:
++        process.communicate("stop\n", timeout=5)
++    except subprocess.TimeoutExpired:
++        process.kill()
++        process.communicate()
++
++
+ class TestServerClientSystem:
+     @pytest.fixture(scope="module", autouse=True)
+     def server_for_tests(self):
+@@ -28,63 +67,52 @@ class TestServerClientSystem:
+             yield "external-server"
+             return
+ 
++        java = shutil.which("java")
++        if java is None:
++            raise RuntimeError("java is not installed: system tests need the server")
++
+         project_root = Path(__file__).resolve().parents[4]
+         server_dir = project_root / "server"
+         jar_path = server_dir / "HomeTask04Java.jar"
+ 
+-        process = Popen(
+-            ["java", "-jar", jar_path.name],
++        # Аргументы фиксированы (абсолютный путь к java и jar из репозитория),
++        # shell не используется, внешнего ввода нет.
++        process = subprocess.Popen(  # nosec B603
++            [java, "-jar", jar_path.name],
+             cwd=str(server_dir),
+-            stdin=PIPE,
+-            stdout=PIPE,
+-            stderr=PIPE,
++            stdin=subprocess.PIPE,
++            stdout=subprocess.DEVNULL,
++            stderr=subprocess.DEVNULL,
+             text=True,
+         )
+-
+-        _wait_port("127.0.0.1", 7000, timeout_s=12)
+-
+-        yield "local-server"
+-
+-        try:
+-            if process.stdin:
+-                process.stdin.write("stop\n")
+-                process.stdin.flush()
+-        except Exception:
+-            pass
+-
+         try:
+-            process.wait(timeout=5)
+-        except Exception:
+-            try:
+-                process.terminate()
+-                process.wait(timeout=3)
+-            except Exception:
+-                try:
+-                    process.kill()
+-                except Exception:
+-                    pass
++            _wait_port("127.0.0.1", 7000, timeout_s=12)
++            _wait_ready("http://localhost:7000")
++            yield "local-server"
++        finally:
++            _stop_server(process)
+ 
+     def setup_method(self):
+         self.client = Client(os.getenv("SERVER_URL", "http://localhost:7000"), None)
+ 
+     def test_client_register_success(self):
+         # arrange
+-        rand_value = randint(0, 2000)
+-        login = f"loginRegisterCorrect_{rand_value}"
++        login = _unique_login("loginRegisterCorrect")
+ 
+         # act
+         account = self.client.register(login, "somePassword")
+ 
+         # assert
+         assert account is not None
+-        assert account.active_session
++        # Номер сессии 0 корректен (сервер выдаёт его первым), поэтому
++        # проверяем наличие сессии, а не её "истинность".
++        assert account.active_session is not None
+ 
+         self.client.logout(account)
+ 
+     def test_client_login_success(self):
+         # arrange
+-        rand_value = randint(0, 2000)
+-        login = f"loginCorrectForRelogin_{rand_value}"
++        login = _unique_login("loginCorrectForRelogin")
+         account = self.client.register(login, "somePassword")
+         self.client.logout(account)
+ 
+@@ -93,6 +121,6 @@ class TestServerClientSystem:
+ 
+         # assert
+         assert account is not None
+-        assert account.active_session
++        assert account.active_session is not None
+ 
+         self.client.logout(account)
+diff --git a/x/tests/ru/hse/client/TestServerlessAccountManagerAuth.py b/b/tests/ru/hse/client/TestServerlessAccountManagerAuth.py
+index bad6636..4ddc019 100644
+--- a/x/tests/ru/hse/client/TestServerlessAccountManagerAuth.py
++++ b/b/tests/ru/hse/client/TestServerlessAccountManagerAuth.py
+@@ -2,7 +2,6 @@ import pytest
+ from unittest import mock
+ 
+ from ru.hse.OperationException import OperationException
+-from ru.hse.Account import Account
+ from ru.hse.client.AccountManager import AccountManager
+ from ru.hse.IAccountDataSource import IAccountDataSource
+ from ru.hse.IAuthorizationSource import IAuthorizationSource
+@@ -18,9 +17,6 @@ class TestServerlessAccountManagerAuth:
+         # arrange
+         correct_login = "user"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(
+-            correct_password
+-        )  # Предположим, что метод существует в классе или импортирован
+         correct_session = 1
+ 
+         # record
+@@ -45,11 +41,6 @@ class TestServerlessAccountManagerAuth:
+         # arrange
+         correct_login = "user"
+         incorrect_password = "wrongPassword"  # Исправлено: должно отличаться от корректного пароля в коде Java (в оригинале оба были somePassword)
+-        encodedIncorrect = (
+-            AccountManager.get_encoded_password(incorrect_password)
+-            if hasattr(AccountManager, "get_encoded_password")
+-            else ""
+-        )
+ 
+         # record
+         self.auth_source.login.return_value = OperationResponse(
+@@ -93,7 +84,6 @@ class TestServerlessAccountManagerAuth:
+         # arrange
+         correct_login = "user"
+         incorrect_password = "somePassword"
+-        encodedIncorrect = "mocked_encoded"
+         correct_session = 1
+ 
+         # record
+@@ -128,7 +118,6 @@ class TestServerlessAccountManagerAuth:
+         # arrange
+         correct_login = "user"
+         incorrect_password = "somePassword"
+-        encodedIncorrect = "mocked_encoded"
+         correct_session = 1
+ 
+         # record
+@@ -170,7 +159,6 @@ class TestServerlessAccountManagerAuth:
+         # arrange
+         correct_login = "user"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         correct_session = 1
+ 
+         # record
+@@ -200,7 +188,6 @@ class TestServerlessAccountManagerAuth:
+         # arrange
+         correct_login = "user"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         correct_session = 1
+ 
+         # record
+@@ -240,7 +227,6 @@ class TestServerlessAccountManagerAuth:
+         # arrange
+         correct_login = "user"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         correct_session = 1
+ 
+         # record
+@@ -279,8 +265,6 @@ class TestServerlessAccountManagerAuth:
+ 
+     def test_account_manager_init_null_argument_first(self):
+         # arrange
+-        manager = None
+-        data_source = "some_data_source"  # Предполагаем, что dataSource передается как параметр в Java-версии
+ 
+         # act
+         with pytest.raises(OperationException) as excinfo:
+@@ -425,10 +409,8 @@ class TestServerlessAccountManagerAuth:
+         # arrange
+         correct_login = "user"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         correct_session = 1
+         incorrect_session = 9
+-        delta_correct_deposit = 100.0
+ 
+         # record
+         self.auth_source.login.return_value = OperationResponse(
+diff --git a/x/tests/ru/hse/client/TestServerlessAccountModuleData.py b/b/tests/ru/hse/client/TestServerlessAccountModuleData.py
+index 18c65d3..2a52134 100644
+--- a/x/tests/ru/hse/client/TestServerlessAccountModuleData.py
++++ b/b/tests/ru/hse/client/TestServerlessAccountModuleData.py
+@@ -161,7 +161,6 @@ class TestServerlessAccountModuleData:
+         # arrange
+         correct_login = "user"
+         correct_session = 1
+-        init_balance = 100.0
+         delta_correct_deposit = 100.0
+         delta_correct_withdraw = 100.0
+ 
+@@ -211,7 +210,6 @@ class TestServerlessAccountModuleData:
+         # arrange
+         correct_login = "user"
+         correct_session = 1
+-        init_balance = 50.0
+         delta_correct_withdraw = 100.0
+ 
+         # record
+@@ -252,7 +250,7 @@ class TestServerlessAccountModuleData:
+         ), "Response is null for getBalance on not connected account"
+         assert (
+             response.code == OperationResponse.CONNECTION_ERROR
+-        ), f"Expected CONNECTION_ERROR but got Connection error in getBalance test"
++        ), "Expected CONNECTION_ERROR but got Connection error in getBalance test"
+         assert (
+             response.body is None
+         ), "Response data body should be None when no dataSource initialized"
+@@ -303,7 +301,6 @@ class TestServerlessAccountModuleData:
+         # arrange
+         correct_login = "user"
+         correct_session = 1
+-        init_balance = 50.0
+ 
+         # record
+         error_response = OperationResponse(exception_code, None)
+diff --git a/x/tests/ru/hse/client/TestServerlessClientIntegrationAuth.py b/b/tests/ru/hse/client/TestServerlessClientIntegrationAuth.py
+index efb17f7..66c5a0f 100644
+--- a/x/tests/ru/hse/client/TestServerlessClientIntegrationAuth.py
++++ b/b/tests/ru/hse/client/TestServerlessClientIntegrationAuth.py
+@@ -4,7 +4,6 @@ from unittest import mock
+ from ru.hse.OperationException import OperationException
+ from ru.hse.Account import Account
+ from ru.hse.OperationResponse import OperationResponse
+-from ru.hse.client.AccountManager import AccountManager
+ from ru.hse.client.Client import Client
+ from ru.hse.IAuthorizationSource import IAuthorizationSource
+ from ru.hse.IAccountDataSource import IAccountDataSource
+@@ -19,7 +18,6 @@ class TestServerlessClientIntegrationAuth:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+ 
+         # record
+@@ -51,7 +49,6 @@ class TestServerlessClientIntegrationAuth:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+ 
+         # record
+@@ -77,7 +74,6 @@ class TestServerlessClientIntegrationAuth:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+ 
+         # record
+@@ -108,7 +104,6 @@ class TestServerlessClientIntegrationAuth:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+ 
+         # record
+@@ -140,7 +135,6 @@ class TestServerlessClientIntegrationAuth:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+ 
+         # record
+@@ -175,12 +169,10 @@ class TestServerlessClientIntegrationAuth:
+     def test_client_logout_not_logged_local(self):
+         # arrange
+         correct_login = "someLogin"
+-        correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         client = Client(self.auth_source, self.data_source)
+         a = Account(correct_login)  # white box :(
+-        a.activeSession = session_id
++        a.active_session = session_id
+         a.init_data_storage(self.data_source)
+ 
+         # act
+@@ -201,7 +193,6 @@ class TestServerlessClientIntegrationAuth:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+ 
+         # record
+@@ -233,7 +224,6 @@ class TestServerlessClientIntegrationAuth:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+ 
+         # record
+@@ -265,9 +255,6 @@ class TestServerlessClientIntegrationAuth:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(
+-            correct_password
+-        )  # Предположим, что метод get_encoded_password имитирован или существует в классе (используется как есть)
+         session_id = 1
+ 
+         # record
+diff --git a/x/tests/ru/hse/client/TestServerlessClientIntegrationData.py b/b/tests/ru/hse/client/TestServerlessClientIntegrationData.py
+index 9965304..958a847 100644
+--- a/x/tests/ru/hse/client/TestServerlessClientIntegrationData.py
++++ b/b/tests/ru/hse/client/TestServerlessClientIntegrationData.py
+@@ -1,9 +1,10 @@
++import contextlib
++
+ import pytest
+ from unittest import mock
+ 
+ from ru.hse.OperationException import OperationException
+ from ru.hse.client.Client import Client
+-from ru.hse.client.AccountManager import AccountManager
+ from ru.hse.IAccountDataSource import IAccountDataSource
+ from ru.hse.IAuthorizationSource import IAuthorizationSource
+ from ru.hse.OperationResponse import OperationResponse
+@@ -18,7 +19,6 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         start_balance = 0.0
+ 
+@@ -46,7 +46,6 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         start_balance = 0.0
+ 
+@@ -95,7 +94,6 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         start_balance = 0.0
+ 
+@@ -135,7 +133,6 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         delta_correct_deposit = 100.0
+ 
+@@ -163,7 +160,6 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         delta_correct_deposit = 100.0
+ 
+@@ -195,9 +191,7 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+-        start_balance = 0.0
+         delta_correct_deposit = 100.0
+ 
+         # record
+@@ -237,7 +231,6 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         start_balance = 0.0
+         delta_correct_deposit = 100.0
+@@ -264,10 +257,8 @@ class TestServerlessClientIntegrationData:
+         a = client.login(correct_login, correct_password)
+         client.logout(a)
+ 
+-        try:
++        with contextlib.suppress(OperationException):
+             Client.deposit(a, delta_correct_deposit)
+-        except OperationException as _:
+-            pass
+ 
+         a = client.login(correct_login, correct_password)
+ 
+@@ -291,7 +282,6 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         delta_correct_deposit = 100.0
+ 
+@@ -329,7 +319,6 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         start_balance = 0.0
+         delta_correct_deposit = 100.0
+@@ -351,10 +340,8 @@ class TestServerlessClientIntegrationData:
+         client = Client(self.auth_source, self.data_source)
+         a = client.login(correct_login, correct_password)
+         client.logout(a)
+-        try:
++        with contextlib.suppress(OperationException):
+             Client.deposit(a, delta_correct_deposit)
+-        except OperationException as _:
+-            pass
+         a = client.login(correct_login, correct_password)
+ 
+         # act
+@@ -437,11 +424,7 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(
+-            correct_password
+-        )  # Замените на актуальную реализацию получения хеша пароля
+         session_id = 1
+-        start_balance = 0.0
+         delta_withdraw = 100.0
+         delta_deposit = 100.0
+ 
+@@ -477,7 +460,6 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         delta_withdraw = 100.0
+ 
+@@ -516,7 +498,6 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         start_balance = 0.0
+         delta_withdraw = 100.0
+@@ -542,10 +523,8 @@ class TestServerlessClientIntegrationData:
+         client = Client(self.auth_source, self.data_source)
+         account = client.login(correct_login, correct_password)
+         client.logout(account)
+-        try:
++        with contextlib.suppress(OperationException):
+             Client.withdraw(account, delta_withdraw)
+-        except OperationException as _:
+-            pass
+         new_account = client.login(correct_login, correct_password)
+ 
+         # act
+@@ -568,9 +547,7 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+-        start_balance = 0.0
+         delta_correct_withdraw = 100.0
+ 
+         # record
+@@ -610,7 +587,6 @@ class TestServerlessClientIntegrationData:
+         # arrange
+         correct_login = "someLogin"
+         correct_password = "somePassword"
+-        encoded_password = AccountManager.get_encoded_password(correct_password)
+         session_id = 1
+         start_balance = 0.0
+         delta_correct_withdraw = 100.0

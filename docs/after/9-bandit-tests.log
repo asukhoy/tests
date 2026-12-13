@@ -1,0 +1,29 @@
+$ bandit -r tests -c bandit_tests.yaml
+[main]	INFO	profile include tests: None
+[main]	INFO	profile exclude tests: B105,B101
+[main]	INFO	cli include tests: None
+[main]	INFO	cli exclude tests: None
+[main]	INFO	using config: bandit_tests.yaml
+[main]	INFO	running on Python 3.13.18
+Run started:2026-12-13 14:41:27.539462+00:00
+
+Test results:
+	No issues identified.
+
+Code scanned:
+	Total lines of code: 1308
+	Total lines skipped (#nosec): 0
+	Total potential issues skipped due to specifically being disabled (e.g., #nosec BXXX): 2
+
+Run metrics:
+	Total issues (by severity):
+		Undefined: 0
+		Low: 0
+		Medium: 0
+		High: 0
+	Total issues (by confidence):
+		Undefined: 0
+		Low: 0
+		Medium: 0
+		High: 0
+Files skipped (0):
