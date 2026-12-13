@@ -2,7 +2,8 @@
 
 **Отчёт, аналитическая часть.** Фактическая часть (консольный вывод всех проверок) собирается автоматически
 в GitHub Actions: она публикуется в Summary запуска и загружается как artifact `static-analysis-report`.
-Её локальная копия, полученная теми же командами, лежит в `docs/after/static-analysis-report.md`.
+
+Успешный запуск CI: https://github.com/asukhoy/tests/actions/runs/49130617356
 
 Студент: Артём Сухомлин (Artem Sukhomlin), НИУ ВШЭ, ФКН, ПИ, группа БПИ244.
 
